@@ -6,6 +6,8 @@
 
 Ubah satu dongle USB Wi-Fi MT7601U murah menjadi **SoftAP / Mobile Hotspot ala Windows (Virtual Wi-Fi Miniport)** di Linux — tetap tersambung ke Wi-Fi router utama (`wlan0`) **sekaligus** memancarkan hotspot WPA2-AES (`ap0`) ke HP atau perangkat lain di channel yang sama.
 
+![MT7601U SoftAP Control Center TUI](docs/tui-preview.png)
+
 ---
 
 ## Latar Belakang
@@ -48,7 +50,8 @@ mt7601u-softap/
 ├── patches/
 │   └── 0001-wifi-mt7601u-add-concurrent-sta-ap-softap-support.patch  # Diff bersih di atas veltoscore/mt7601u-ap-dkms
 ├── docs/
-│   └── ARCHITECTURE.md                                       # Penjelasan teknis register MAC, multi-VIF & crypto
+│   ├── ARCHITECTURE.md                                       # Penjelasan teknis register MAC, multi-VIF & crypto
+│   └── tui-preview.png                                       # Preview tampilan TUI
 ├── mt7601u-softap                                            # Script CLI SoftAP (hostapd + dnsmasq + NAT)
 ├── mt7601u-softap-tui                                        # Aplikasi TUI interaktif (Python curses + QR Code)
 ├── install.sh                                                # Installer otomatis (DKMS + CLI + TUI + NetworkManager)

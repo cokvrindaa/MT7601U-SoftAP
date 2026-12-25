@@ -6,6 +6,8 @@
 
 Turn a single budget MT7601U USB Wi-Fi dongle into a **Windows Mobile Hotspot / Virtual Wi-Fi Miniport-style SoftAP** on Linux — stay connected to your router over Wi-Fi (`wlan0`) while simultaneously broadcasting a WPA2-AES hotspot (`ap0`) to your phone or other devices on the same channel.
 
+![MT7601U SoftAP Control Center TUI](docs/tui-preview.png)
+
 ---
 
 ## Why This Project Exists
@@ -48,7 +50,8 @@ mt7601u-softap/
 ├── patches/
 │   └── 0001-wifi-mt7601u-add-concurrent-sta-ap-softap-support.patch  # Clean diff over veltoscore/mt7601u-ap-dkms
 ├── docs/
-│   └── ARCHITECTURE.md                                       # Hardware registers, multi-VIF & crypto deep dive
+│   ├── ARCHITECTURE.md                                       # Hardware registers, multi-VIF & crypto deep dive
+│   └── tui-preview.png                                       # TUI dashboard screenshot
 ├── mt7601u-softap                                            # Bash CLI SoftAP manager (hostapd + dnsmasq + NAT)
 ├── mt7601u-softap-tui                                        # Interactive Python curses TUI + QR Code modal
 ├── install.sh                                                # Automated DKMS + CLI + TUI + NetworkManager installer
