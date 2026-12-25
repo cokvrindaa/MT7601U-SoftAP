@@ -1,0 +1,700 @@
+#!/usr/bin/env bash
+# mt7601u-softap — Windows-SoftAP-style CLI manager for MediaTek MT7601U
+# Supports Concurrent STA+AP (Single-Channel Concurrency) and Dedicated AP-only modes.
+
+set -euo pipefail
+
+CONF_FILE="/etc/mt7601u-softap.conf"
+RUN_DIR="/run/mt7601u-softap"
+STATE_FILE="$RUN_DIR/state.env"
+HOSTAPD_CONF="$RUN_DIR/hostapd.conf"
+HOSTAPD_PID="$RUN_DIR/hostapd.pid"
+HOSTAPD_LOG="$RUN_DIR/hostapd.log"
+DNSMASQ_CONF="$RUN_DIR/dnsmasq.conf"
+DNSMASQ_PID="$RUN_DIR/dnsmasq.pid"
+DNSMASQ_LEASES="$RUN_DIR/dnsmasq.leases"
+DNSMASQ_LOG="$RUN_DIR/dnsmasq.log"
+FW_COMMENT="mt7601u-softap"
+
+# Default configuration
+SSID="CachyOS-Hotspot"
+PASSPHRASE="Hotspot12345"
+MODE="concurrent"          # concurrent | ap-only
+STA_IFACE="auto"           # auto-detect mt7601u interface
+AP_IFACE="ap0"             # virtual AP interface name in concurrent mode
+UPSTREAM_IFACE="auto"      # auto-detect default route interface (or "none")
+CHANNEL="auto"             # auto = match STA channel (concurrent) or 6 (ap-only)
+COUNTRY=""                 # optional 2-letter regdom, e.g. ID (empty = inherit kernel regdom)
+AP_IP="10.42.76.1"
+DHCP_START="10.42.76.10"
+DHCP_END="10.42.76.100"
+SUBNET_CIDR="10.42.76.0/24"
+DNS_SERVERS="1.1.1.1,8.8.8.8"
+
+RED=$'\033[0;31m'
+GREEN=$'\033[0;32m'
+YELLOW=$'\033[1;33m'
+CYAN=$'\033[0;36m'
+BOLD=$'\033[1m'
+NC=$'\033[0m'
+
+info()  { echo -e "${CYAN}[INFO]${NC} $*"; }
+ok()    { echo -e "${GREEN}[OK]${NC}   $*"; }
+warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
+err()   { echo -e "${RED}[ERR]${NC}  $*" >&2; }
+
+need_root() {
+    if [[ $EUID -ne 0 ]]; then
+        err "Perintah ini memerlukan hak root. Jalankan dengan: sudo mt7601u-softap $*"
+        exit 1
+    fi
+}
+
+load_config() {
+    if [[ -f "$CONF_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$CONF_FILE"
+    fi
+}
+
+save_config() {
+    umask 077
+    cat > "$CONF_FILE" <<EOF
+# Konfigurasi mt7601u-softap (permissions 600)
+SSID=$(printf '%q' "$SSID")
+PASSPHRASE=$(printf '%q' "$PASSPHRASE")
+MODE=$(printf '%q' "$MODE")
+STA_IFACE=$(printf '%q' "$STA_IFACE")
+AP_IFACE=$(printf '%q' "$AP_IFACE")
+UPSTREAM_IFACE=$(printf '%q' "$UPSTREAM_IFACE")
+CHANNEL=$(printf '%q' "$CHANNEL")
+COUNTRY=$(printf '%q' "$COUNTRY")
+AP_IP=$(printf '%q' "$AP_IP")
+DHCP_START=$(printf '%q' "$DHCP_START")
+DHCP_END=$(printf '%q' "$DHCP_END")
+SUBNET_CIDR=$(printf '%q' "$SUBNET_CIDR")
+DNS_SERVERS=$(printf '%q' "$DNS_SERVERS")
+EOF
+    chmod 600 "$CONF_FILE"
+}
+
+detect_mt7601u_iface() {
+    local netdev drv drv_name iftype
+    for netdev in /sys/class/net/*; do
+        netdev="$(basename "$netdev")"
+        [[ -L "/sys/class/net/$netdev/device/driver" ]] || continue
+        drv="$(readlink -f "/sys/class/net/$netdev/device/driver")"
+        drv_name="$(basename "$drv")"
+        if [[ "$drv_name" == "mt7601u" ]]; then
+            # Prefer managed (STA) interface over existing virtual AP interface
+            iftype="$(iw dev "$netdev" info 2>/dev/null | awk '/type / {print $2; exit}')"
+            if [[ "$iftype" == "managed" || "$netdev" != "$AP_IFACE" ]]; then
+                echo "$netdev"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+detect_upstream_iface() {
+    local exclude="$1"
+    local dev
+    while read -r dev; do
+        [[ -n "$dev" && "$dev" != "$exclude" ]] && { echo "$dev"; return 0; }
+    done < <(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1)}}')
+    return 1
+}
+
+compute_ap_mac() {
+    local base="$1"
+    local b0=$(( 16#${base%%:*} ))
+    local rest="${base#*:}"
+    local ap_b0
+    if (( (b0 & 0x02) == 0 )); then
+        ap_b0=$(( b0 | 0x02 ))
+    else
+        ap_b0=$(( b0 ^ 0x04 ))
+    fi
+    printf "%02x:%s\n" "$ap_b0" "$rest"
+}
+
+cleanup_iptables_table() {
+    local table="$1"
+    local rule
+    # Delete any rule tagged with our comment (bottom-up via iptables-save)
+    while IFS= read -r rule; do
+        [[ -z "$rule" ]] && continue
+        # Convert "-A CHAIN ..." to "-D CHAIN ..."
+        # shellcheck disable=SC2086
+        eval "iptables -t $table ${rule/-A /-D }" 2>/dev/null || true
+    done < <(iptables-save -t "$table" 2>/dev/null | grep -- "--comment \"*$FW_COMMENT\"*" || true)
+}
+
+cleanup_firewall() {
+    cleanup_iptables_table filter
+    cleanup_iptables_table nat
+    cleanup_iptables_table mangle
+}
+
+setup_firewall() {
+    local ap_dev="$1"
+    local up_dev="$2"
+
+    cleanup_firewall
+
+    # Allow DHCP, DNS, and ICMP on AP interface (inserted at top so UFW doesn't block)
+    iptables -I INPUT 1 -i "$ap_dev" -p udp --dport 67:68 -m comment --comment "$FW_COMMENT" -j ACCEPT
+    iptables -I INPUT 1 -i "$ap_dev" -p udp --dport 53 -m comment --comment "$FW_COMMENT" -j ACCEPT
+    iptables -I INPUT 1 -i "$ap_dev" -p tcp --dport 53 -m comment --comment "$FW_COMMENT" -j ACCEPT
+    iptables -I INPUT 1 -i "$ap_dev" -p icmp -m comment --comment "$FW_COMMENT" -j ACCEPT
+
+    if [[ -n "$up_dev" && "$up_dev" != "none" ]]; then
+        sysctl -qw net.ipv4.ip_forward=1
+        iptables -I FORWARD 1 -i "$ap_dev" -o "$up_dev" -m comment --comment "$FW_COMMENT" -j ACCEPT
+        iptables -I FORWARD 1 -i "$up_dev" -o "$ap_dev" -m conntrack --ctstate RELATED,ESTABLISHED -m comment --comment "$FW_COMMENT" -j ACCEPT
+        iptables -t nat -A POSTROUTING -s "$SUBNET_CIDR" -o "$up_dev" -m comment --comment "$FW_COMMENT" -j MASQUERADE
+        iptables -t mangle -A FORWARD -o "$up_dev" -p tcp --tcp-flags SYN,RST SYN -m comment --comment "$FW_COMMENT" -j TCPMSS --clamp-mss-to-pmtu
+    fi
+}
+
+stop_daemons() {
+    local pid
+    for pidfile in "$HOSTAPD_PID" "$DNSMASQ_PID"; do
+        if [[ -f "$pidfile" ]]; then
+            pid="$(cat "$pidfile" 2>/dev/null || true)"
+            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+                kill "$pid" 2>/dev/null || true
+                for _ in $(seq 1 20); do
+                    kill -0 "$pid" 2>/dev/null || break
+                    sleep 0.1
+                done
+                kill -9 "$pid" 2>/dev/null || true
+            fi
+            rm -f "$pidfile"
+        fi
+    done
+    # Fallback kill if pidfile was missing
+    pkill -f "hostapd.*$HOSTAPD_CONF" 2>/dev/null || true
+    pkill -f "dnsmasq.*$DNSMASQ_CONF" 2>/dev/null || true
+}
+
+cmd_stop() {
+    need_root stop
+    local active_mode="" active_ap="" active_sta=""
+    if [[ -f "$STATE_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$STATE_FILE"
+        active_mode="${ACTIVE_MODE:-}"
+        active_ap="${ACTIVE_AP_IFACE:-}"
+        active_sta="${ACTIVE_STA_IFACE:-}"
+    fi
+
+    info "Menghentikan MT7601U SoftAP..."
+    stop_daemons
+    cleanup_firewall
+
+    if [[ "$active_mode" == "concurrent" ]]; then
+        local del_iface="${active_ap:-$AP_IFACE}"
+        if ip link show "$del_iface" >/dev/null 2>&1; then
+            ip link set "$del_iface" down 2>/dev/null || true
+            iw dev "$del_iface" del 2>/dev/null || true
+            ok "Virtual AP interface '$del_iface' dihapus (koneksi STA '$active_sta' tetap aktif)."
+        fi
+    elif [[ "$active_mode" == "ap-only" && -n "$active_sta" ]]; then
+        ip addr flush dev "$active_sta" 2>/dev/null || true
+        ip link set "$active_sta" down 2>/dev/null || true
+        iw dev "$active_sta" set type managed 2>/dev/null || true
+        ip link set "$active_sta" up 2>/dev/null || true
+        if command -v nmcli >/dev/null 2>&1; then
+            nmcli device set "$active_sta" managed yes 2>/dev/null || true
+        fi
+        ok "Adapter '$active_sta' dikembalikan ke mode Wi-Fi Client (managed)."
+    else
+        # Clean up stale ap0 if present
+        load_config
+        if ip link show "$AP_IFACE" >/dev/null 2>&1; then
+            ip link set "$AP_IFACE" down 2>/dev/null || true
+            iw dev "$AP_IFACE" del 2>/dev/null || true
+        fi
+    fi
+
+    rm -f "$STATE_FILE" "$HOSTAPD_CONF" "$DNSMASQ_CONF"
+    ok "SoftAP berhenti dengan bersih."
+}
+
+cmd_start() {
+    need_root start
+    load_config
+
+    # Parse optional CLI overrides
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --ssid)       SSID="$2"; shift 2 ;;
+            --password)   PASSPHRASE="$2"; shift 2 ;;
+            --mode)       MODE="$2"; shift 2 ;;
+            --channel)    CHANNEL="$2"; shift 2 ;;
+            --upstream)   UPSTREAM_IFACE="$2"; shift 2 ;;
+            --sta-iface)  STA_IFACE="$2"; shift 2 ;;
+            --ap-iface)   AP_IFACE="$2"; shift 2 ;;
+            *) err "Opsi tidak dikenal: $1"; exit 1 ;;
+        esac
+    done
+
+    # Validate tools
+    for bin in iw ip hostapd dnsmasq iptables; do
+        if ! command -v "$bin" >/dev/null 2>&1; then
+            err "Tool '$bin' tidak ditemukan. Jalankan install.sh terlebih dahulu."
+            exit 1
+        fi
+    done
+
+    # Validate passphrase
+    if (( ${#PASSPHRASE} < 8 || ${#PASSPHRASE} > 63 )); then
+        err "Password WPA2 harus 8–63 karakter (saat ini ${#PASSPHRASE} karakter)."
+        exit 1
+    fi
+
+    if [[ "$MODE" != "concurrent" && "$MODE" != "ap-only" ]]; then
+        err "MODE harus 'concurrent' atau 'ap-only' (diterima: '$MODE')."
+        exit 1
+    fi
+
+    # Stop any previous instance cleanly
+    if [[ -f "$STATE_FILE" || -f "$HOSTAPD_PID" || -f "$DNSMASQ_PID" ]]; then
+        warn "SoftAP sebelumnya masih aktif — menghentikan dulu..."
+        cmd_stop
+    fi
+
+    # Detect MT7601U interface
+    local sta_dev="$STA_IFACE"
+    if [[ "$sta_dev" == "auto" ]]; then
+        if ! sta_dev="$(detect_mt7601u_iface)"; then
+            err "Adapter MT7601U tidak terdeteksi! Pastikan dongle tercolok dan modul mt7601u ter-load."
+            exit 1
+        fi
+    fi
+
+    if ! ip link show "$sta_dev" >/dev/null 2>&1; then
+        err "Interface '$sta_dev' tidak ditemukan."
+        exit 1
+    fi
+
+    local phy
+    phy="$(iw dev "$sta_dev" info | awk '/wiphy/ {print "phy"$2; exit}')"
+    if [[ -z "$phy" ]]; then
+        err "Gagal membaca wiphy untuk '$sta_dev'."
+        exit 1
+    fi
+
+    # Check driver AP & combination capabilities
+    local iw_info
+    iw_info="$(iw phy "$phy" info)"
+    if ! grep -qE '^\s+\* AP$' <<< "$iw_info"; then
+        err "Driver mt7601u yang sedang aktif BELUM mendukung mode AP!"
+        err "Jalankan 'sudo ./install.sh' dari direktori repository mt7601u-softap terlebih dahulu."
+        exit 1
+    fi
+    if [[ "$MODE" == "concurrent" ]] && ! grep -q "valid interface combinations" <<< "$iw_info"; then
+        err "Driver mt7601u yang aktif hanya AP-only (belum mendukung concurrent STA+AP)."
+        err "Install driver versi 0.3.0 dari install.sh, atau pakai: sudo mt7601u-softap start --mode ap-only"
+        exit 1
+    fi
+
+    mkdir -p "$RUN_DIR"
+    chmod 700 "$RUN_DIR"
+
+    local ap_dev="" run_channel="" beacon_int="100" up_dev=""
+
+    if [[ "$MODE" == "concurrent" ]]; then
+        ap_dev="$AP_IFACE"
+
+        # Detect active STA channel & beacon interval
+        local sta_chan
+        sta_chan="$(iw dev "$sta_dev" info | awk '/channel / {print $2; exit}')"
+        if [[ -z "$sta_chan" ]]; then
+            err "Mode 'concurrent' butuh '$sta_dev' sedang tersambung ke Wi-Fi terlebih dahulu!"
+            err "Hubungkan Wi-Fi dulu, atau pakai mode tunggal: sudo mt7601u-softap start --mode ap-only"
+            exit 1
+        fi
+
+        if [[ "$CHANNEL" != "auto" && "$CHANNEL" != "$sta_chan" ]]; then
+            warn "Concurrent STA+AP wajib di channel yang sama dengan STA ($sta_chan). Mengabaikan channel=$CHANNEL."
+        fi
+        run_channel="$sta_chan"
+
+        local detected_bi
+        detected_bi="$(iw dev "$sta_dev" link 2>/dev/null | awk '/beacon int:/ {print $3; exit}')"
+        [[ -n "$detected_bi" ]] && beacon_int="$detected_bi"
+
+        # Determine upstream (defaults to STA interface or default route)
+        if [[ "$UPSTREAM_IFACE" == "auto" ]]; then
+            up_dev="$(detect_upstream_iface "$ap_dev" || echo "$sta_dev")"
+        else
+            up_dev="$UPSTREAM_IFACE"
+        fi
+
+        # Create virtual AP interface with hardware-compatible local MAC
+        local base_mac ap_mac
+        base_mac="$(cat "/sys/class/net/$sta_dev/address")"
+        ap_mac="$(compute_ap_mac "$base_mac")"
+
+        if ip link show "$ap_dev" >/dev/null 2>&1; then
+            ip link set "$ap_dev" down 2>/dev/null || true
+            iw dev "$ap_dev" del 2>/dev/null || true
+        fi
+
+        info "Membuat virtual AP '$ap_dev' (MAC $ap_mac) di atas '$sta_dev' ($phy, channel $run_channel)..."
+        if ! iw dev "$sta_dev" interface add "$ap_dev" type __ap addr "$ap_mac"; then
+            err "Gagal membuat virtual interface '$ap_dev'."
+            exit 1
+        fi
+
+        # Ensure NetworkManager never touches ap0
+        if command -v nmcli >/dev/null 2>&1; then
+            nmcli device set "$ap_dev" managed no 2>/dev/null || true
+        fi
+    else
+        # ap-only mode: take over STA interface directly
+        ap_dev="$sta_dev"
+        run_channel="$CHANNEL"
+        [[ "$run_channel" == "auto" ]] && run_channel="6"
+
+        if [[ "$UPSTREAM_IFACE" == "auto" ]]; then
+            up_dev="$(detect_upstream_iface "$ap_dev" || echo "none")"
+        else
+            up_dev="$UPSTREAM_IFACE"
+        fi
+
+        warn "Mode 'ap-only': mengambil alih '$ap_dev' dari NetworkManager (Wi-Fi client akan terputus)."
+        if command -v nmcli >/dev/null 2>&1; then
+            nmcli device set "$ap_dev" managed no 2>/dev/null || true
+        fi
+        sleep 0.5
+        ip link set "$ap_dev" down 2>/dev/null || true
+        ip addr flush dev "$ap_dev" 2>/dev/null || true
+    fi
+
+    # Save state early so cleanup works if anything below fails
+    cat > "$STATE_FILE" <<EOF
+ACTIVE_MODE=$MODE
+ACTIVE_STA_IFACE=$sta_dev
+ACTIVE_AP_IFACE=$ap_dev
+ACTIVE_UPSTREAM=$up_dev
+ACTIVE_CHANNEL=$run_channel
+ACTIVE_SSID=$(printf '%q' "$SSID")
+ACTIVE_AP_IP=$AP_IP
+EOF
+
+    # Rollback trap if startup fails
+    on_start_error() {
+        err "Startup SoftAP gagal — membersihkan konfigurasi..."
+        cmd_stop >/dev/null 2>&1 || true
+        exit 1
+    }
+    trap on_start_error ERR
+
+    # Configure IP on AP interface
+    ip addr flush dev "$ap_dev"
+    ip addr add "${AP_IP}/24" dev "$ap_dev"
+    ip link set "$ap_dev" up
+
+    # Generate hostapd.conf
+    umask 077
+    cat > "$HOSTAPD_CONF" <<EOF
+interface=$ap_dev
+driver=nl80211
+ssid=$SSID
+hw_mode=g
+channel=$run_channel
+beacon_int=$beacon_int
+ieee80211n=1
+ht_capab=[SHORT-GI-20]
+wmm_enabled=1
+auth_algs=1
+ignore_broadcast_ssid=0
+wpa=2
+wpa_passphrase=$PASSPHRASE
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+ctrl_interface=$RUN_DIR/hostapd-ctrl
+EOF
+    if [[ -n "$COUNTRY" ]]; then
+        echo "country_code=$COUNTRY" >> "$HOSTAPD_CONF"
+    fi
+    chmod 600 "$HOSTAPD_CONF"
+
+    # Generate dnsmasq.conf (bound strictly to ap_dev / AP_IP, no conflict with systemd-resolved)
+    cat > "$DNSMASQ_CONF" <<EOF
+interface=$ap_dev
+listen-address=$AP_IP
+bind-interfaces
+except-interface=lo
+dhcp-range=$DHCP_START,$DHCP_END,255.255.255.0,12h
+dhcp-option=option:router,$AP_IP
+dhcp-option=option:dns-server,$AP_IP
+dhcp-leasefile=$DNSMASQ_LEASES
+pid-file=$DNSMASQ_PID
+log-facility=$DNSMASQ_LOG
+no-resolv
+no-hosts
+domain-needed
+bogus-priv
+EOF
+    # Add upstream DNS servers (plus router gateway DNS if available)
+    local gw_ip
+    gw_ip="$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')"
+    if [[ -n "$gw_ip" && "$gw_ip" != "$AP_IP" ]]; then
+        echo "server=$gw_ip" >> "$DNSMASQ_CONF"
+    fi
+    IFS=',' read -ra dns_list <<< "$DNS_SERVERS"
+    for srv in "${dns_list[@]}"; do
+        srv="${srv// /}"
+        [[ -n "$srv" ]] && echo "server=$srv" >> "$DNSMASQ_CONF"
+    done
+
+    # Setup firewall & NAT (UFW-safe)
+    info "Menyiapkan firewall (UFW-safe) & NAT (${ap_dev} -> ${up_dev:-none})..."
+    setup_firewall "$ap_dev" "$up_dev"
+
+    # Start hostapd (run detached with stdout/stderr captured so all AP & client logs are saved)
+    rm -f "$HOSTAPD_LOG" "$DNSMASQ_LOG" "$HOSTAPD_PID"
+    info "Menjalankan hostapd (SSID: '$SSID', Channel: $run_channel, WPA2-AES)..."
+    nohup hostapd -t "$HOSTAPD_CONF" </dev/null >"$HOSTAPD_LOG" 2>&1 &
+    echo $! > "$HOSTAPD_PID"
+
+    # Wait up to 6s for AP-ENABLED
+    local ready=0
+    for _ in $(seq 1 30); do
+        if [[ -f "$HOSTAPD_LOG" ]] && grep -q "AP-ENABLED" "$HOSTAPD_LOG"; then
+            ready=1
+            break
+        fi
+        if [[ -f "$HOSTAPD_PID" ]]; then
+            local hpid
+            hpid="$(cat "$HOSTAPD_PID" 2>/dev/null || true)"
+            if [[ -n "$hpid" ]] && ! kill -0 "$hpid" 2>/dev/null; then
+                break
+            fi
+        fi
+        sleep 0.2
+    done
+
+    if [[ "$ready" -ne 1 ]]; then
+        err "hostapd gagal mengaktifkan AP! Log hostapd:"
+        cat "$HOSTAPD_LOG" 2>/dev/null || true
+        false
+    fi
+
+    # Start dnsmasq
+    info "Menjalankan dnsmasq DHCP/DNS pada $AP_IP ($DHCP_START - $DHCP_END)..."
+    dnsmasq --conf-file="$DNSMASQ_CONF"
+
+    trap - ERR
+
+    echo
+    ok "${BOLD}MT7601U SoftAP AKTIF!${NC}"
+    echo "  Mode        : $MODE"
+    echo "  SSID        : $SSID"
+    echo "  Password    : $PASSPHRASE"
+    echo "  Security    : WPA2-PSK (AES-CCMP)"
+    echo "  Channel     : $run_channel (2.4 GHz)"
+    echo "  AP Iface    : $ap_dev ($AP_IP/24)"
+    echo "  Upstream    : ${up_dev:-none (lokal saja)}"
+    echo
+    info "Cek perangkat tersambung : sudo mt7601u-softap status"
+    info "Lihat log real-time      : sudo mt7601u-softap logs"
+    info "Matikan hotspot          : sudo mt7601u-softap stop"
+}
+
+cmd_status() {
+    load_config
+    echo -e "${BOLD}=== MT7601U SoftAP Status ===${NC}"
+    local sta_dev="$STA_IFACE"
+    if [[ "$sta_dev" == "auto" ]]; then
+        sta_dev="$(detect_mt7601u_iface || true)"
+    fi
+
+    if [[ -n "$sta_dev" ]]; then
+        local phy iw_info
+        phy="$(iw dev "$sta_dev" info 2>/dev/null | awk '/wiphy/ {print "phy"$2; exit}')"
+        iw_info="$(iw phy "$phy" info 2>/dev/null || true)"
+        echo -e "\n${CYAN}Adapter & Driver:${NC}"
+        echo "  Interface   : $sta_dev ($phy)"
+        echo "  Driver ver  : $(modinfo mt7601u 2>/dev/null | awk '/^filename:/ {print $2}')"
+        if grep -q "valid interface combinations" <<< "$iw_info"; then
+            echo -e "  Capability  : ${GREEN}AP + Concurrent STA+AP aktif${NC}"
+        elif grep -qE '^\s+\* AP$' <<< "$iw_info"; then
+            echo -e "  Capability  : ${YELLOW}AP-only (tanpa concurrent)${NC}"
+        else
+            echo -e "  Capability  : ${RED}Stock driver (tanpa AP mode)${NC}"
+        fi
+    else
+        echo -e "  ${RED}Adapter MT7601U tidak terdeteksi.${NC}"
+    fi
+
+    echo -e "\n${CYAN}SoftAP Daemon:${NC}"
+    if [[ -f "$STATE_FILE" ]]; then
+        # shellcheck disable=SC1090
+        source "$STATE_FILE"
+        local h_state="${RED}STOPPED${NC}" d_state="${RED}STOPPED${NC}"
+        [[ -f "$HOSTAPD_PID" ]] && kill -0 "$(cat "$HOSTAPD_PID")" 2>/dev/null && h_state="${GREEN}RUNNING${NC} (PID $(cat "$HOSTAPD_PID"))"
+        [[ -f "$DNSMASQ_PID" ]] && kill -0 "$(cat "$DNSMASQ_PID")" 2>/dev/null && d_state="${GREEN}RUNNING${NC} (PID $(cat "$DNSMASQ_PID"))"
+        echo "  Mode        : ${ACTIVE_MODE:-?}"
+        echo "  SSID        : ${ACTIVE_SSID:-?}"
+        echo "  Channel     : ${ACTIVE_CHANNEL:-?}"
+        echo "  AP Iface    : ${ACTIVE_AP_IFACE:-?} (${ACTIVE_AP_IP:-?})"
+        echo "  Upstream    : ${ACTIVE_UPSTREAM:-?}"
+        echo -e "  hostapd     : $h_state"
+        echo -e "  dnsmasq     : $d_state"
+
+        echo -e "\n${CYAN}Client Tersambung (${ACTIVE_AP_IFACE:-ap0}):${NC}"
+        if [[ -n "${ACTIVE_AP_IFACE:-}" ]] && ip link show "$ACTIVE_AP_IFACE" >/dev/null 2>&1; then
+            local dump
+            dump="$(iw dev "$ACTIVE_AP_IFACE" station dump 2>/dev/null || true)"
+            if [[ -n "$dump" ]]; then
+                echo "$dump" | grep -E "^Station|signal:|tx bitrate:|rx bitrate:|connected time:"
+            else
+                echo "  (Belum ada HP/perangkat tersambung)"
+            fi
+        fi
+
+        if [[ -f "$DNSMASQ_LEASES" && -s "$DNSMASQ_LEASES" ]]; then
+            echo -e "\n${CYAN}DHCP Leases:${NC}"
+            awk '{printf "  %-17s  %-15s  %s\n", $2, $3, $4}' "$DNSMASQ_LEASES"
+        fi
+    else
+        echo -e "  Status      : ${YELLOW}INACTIVE${NC}"
+        echo "  Saved SSID  : $SSID"
+        echo "  Saved Mode  : $MODE"
+    fi
+
+    if [[ -n "$sta_dev" ]]; then
+        echo -e "\n${CYAN}Uplink STA ($sta_dev):${NC}"
+        iw dev "$sta_dev" link 2>/dev/null | head -n 6 | sed 's/^/  /'
+    fi
+}
+
+cmd_config() {
+    need_root config
+    load_config
+
+    if [[ $# -eq 0 ]]; then
+        echo -e "${BOLD}Konfigurasi Interaktif MT7601U SoftAP${NC} ($CONF_FILE)"
+        read -r -p "SSID Hotspot [$SSID]: " in_ssid
+        [[ -n "$in_ssid" ]] && SSID="$in_ssid"
+
+        read -r -p "Password WPA2 (min 8 char) [$PASSPHRASE]: " in_pass
+        [[ -n "$in_pass" ]] && PASSPHRASE="$in_pass"
+
+        read -r -p "Mode default (concurrent / ap-only) [$MODE]: " in_mode
+        [[ -n "$in_mode" ]] && MODE="$in_mode"
+
+        read -r -p "Upstream interface (auto / wlan0 / enp1s0 / none) [$UPSTREAM_IFACE]: " in_up
+        [[ -n "$in_up" ]] && UPSTREAM_IFACE="$in_up"
+    else
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --ssid)       SSID="$2"; shift 2 ;;
+                --password)   PASSPHRASE="$2"; shift 2 ;;
+                --mode)       MODE="$2"; shift 2 ;;
+                --channel)    CHANNEL="$2"; shift 2 ;;
+                --upstream)   UPSTREAM_IFACE="$2"; shift 2 ;;
+                --country)    COUNTRY="$2"; shift 2 ;;
+                --dns)        DNS_SERVERS="$2"; shift 2 ;;
+                *) err "Opsi tidak dikenal: $1"; exit 1 ;;
+            esac
+        done
+    fi
+
+    if (( ${#PASSPHRASE} < 8 || ${#PASSPHRASE} > 63 )); then
+        err "Password WPA2 harus 8–63 karakter."
+        exit 1
+    fi
+    if [[ "$MODE" != "concurrent" && "$MODE" != "ap-only" ]]; then
+        err "Mode harus 'concurrent' atau 'ap-only'."
+        exit 1
+    fi
+
+    save_config
+    ok "Konfigurasi disimpan ke $CONF_FILE (chmod 600)."
+    echo "  SSID=$SSID | MODE=$MODE | UPSTREAM=$UPSTREAM_IFACE"
+}
+
+cmd_logs() {
+    echo -e "${BOLD}=== hostapd.log ===${NC}"
+    tail -n 30 "$HOSTAPD_LOG" 2>/dev/null || echo "(kosong)"
+    echo -e "\n${BOLD}=== dnsmasq.log ===${NC}"
+    tail -n 30 "$DNSMASQ_LOG" 2>/dev/null || echo "(kosong)"
+    echo -e "\n${BOLD}=== dmesg (mt7601u) ===${NC}"
+    dmesg 2>/dev/null | grep -i "mt7601" | tail -n 20 || journalctl -k -n 30 --no-pager 2>/dev/null | grep -i "mt7601" | tail -n 20 || true
+}
+
+cmd_tui() {
+    local tui_bin=""
+    local self_dir
+    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -x "/usr/local/bin/mt7601u-softap-tui" ]]; then
+        tui_bin="/usr/local/bin/mt7601u-softap-tui"
+    elif [[ -x "$self_dir/mt7601u-softap-tui" ]]; then
+        tui_bin="$self_dir/mt7601u-softap-tui"
+    else
+        err "Binary TUI 'mt7601u-softap-tui' tidak ditemukan."
+        exit 1
+    fi
+    exec "$tui_bin" "$@"
+}
+
+usage() {
+    cat <<EOF
+${BOLD}mt7601u-softap${NC} — SoftAP / Mobile Hotspot Manager untuk MediaTek MT7601U
+
+Penggunaan:
+  mt7601u-softap tui                  Buka antarmuka TUI interaktif (otomatis sudo)
+  sudo mt7601u-softap start [opsi]    Nyalakan hotspot
+  sudo mt7601u-softap stop            Matikan hotspot & bersihkan NAT/ap0
+  sudo mt7601u-softap restart         Restart hotspot
+  sudo mt7601u-softap status          Lihat status driver, hotspot, & HP tersambung
+  sudo mt7601u-softap config [opsi]   Atur & simpan SSID/password/mode ke $CONF_FILE
+  sudo mt7601u-softap logs            Lihat log hostapd, dnsmasq, dan kernel
+
+Opsi untuk start / config:
+  --ssid <nama>           Nama Wi-Fi hotspot (default: CachyOS-Hotspot)
+  --password <sandi>      Password WPA2, 8–63 karakter
+  --mode <mode>           concurrent (Wi-Fi + Hotspot bersamaan) atau ap-only
+  --channel <1-11|auto>   Channel Wi-Fi (concurrent otomatis ikut channel STA)
+  --upstream <iface|auto> Interface sumber internet (default: auto)
+
+Contoh cepat:
+  mt7601u-softap tui
+  sudo mt7601u-softap config --ssid "PC-Hotspot" --password "rahasia123"
+  sudo mt7601u-softap start
+  sudo mt7601u-softap start --mode ap-only --channel 6
+EOF
+}
+
+main() {
+    local cmd="${1:-}"
+    if [[ -z "$cmd" ]]; then
+        if [[ -t 0 && -t 1 ]]; then
+            cmd="tui"
+        else
+            cmd="help"
+        fi
+    else
+        shift || true
+    fi
+    case "$cmd" in
+        tui)     cmd_tui "$@" ;;
+        start)   cmd_start "$@" ;;
+        stop)    cmd_stop "$@" ;;
+        restart) cmd_stop; cmd_start "$@" ;;
+        status)  cmd_status "$@" ;;
+        config)  cmd_config "$@" ;;
+        logs)    cmd_logs "$@" ;;
+        -h|--help|help) usage ;;
+        *) err "Perintah tidak dikenal: $cmd"; usage; exit 1 ;;
+    esac
+}
+
+main "$@"

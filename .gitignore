@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Kernel module build artifacts
+*.o
+*.ko
+*.ko.*
+*.mod
+*.mod.c
+*.mod.o
+.*.cmd
+.module-common.o
+Module.symvers
+modules.order
+.tmp_versions/
+*.symvers
+*.dwo
+*.ur-safe
+
+# Editor & OS clutter
+.DS_Store
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

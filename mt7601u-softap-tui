@@ -1,0 +1,1087 @@
+#!/usr/bin/env python3
+"""
+mt7601u-softap-tui — Interactive Terminal UI for MediaTek MT7601U SoftAP.
+Zero external Python dependencies (uses stdlib curses + qrencode if installed).
+"""
+
+import curses
+import ipaddress
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+CONF_FILE = Path("/etc/mt7601u-softap.conf")
+RUN_DIR = Path("/run/mt7601u-softap")
+STATE_FILE = RUN_DIR / "state.env"
+HOSTAPD_PID = RUN_DIR / "hostapd.pid"
+HOSTAPD_LOG = RUN_DIR / "hostapd.log"
+DNSMASQ_PID = RUN_DIR / "dnsmasq.pid"
+DNSMASQ_LOG = RUN_DIR / "dnsmasq.log"
+DNSMASQ_LEASES = RUN_DIR / "dnsmasq.leases"
+
+SOFTAP_CLI_CANDIDATES = [
+    "/usr/local/bin/mt7601u-softap",
+    str(Path(__file__).resolve().parent / "mt7601u-softap"),
+]
+
+DEFAULTS = {
+    "SSID": "CachyOS-Hotspot",
+    "PASSPHRASE": "Hotspot12345",
+    "MODE": "concurrent",
+    "STA_IFACE": "auto",
+    "AP_IFACE": "ap0",
+    "UPSTREAM_IFACE": "auto",
+    "CHANNEL": "auto",
+    "COUNTRY": "",
+    "AP_IP": "10.42.76.1",
+    "DHCP_START": "10.42.76.10",
+    "DHCP_END": "10.42.76.100",
+    "SUBNET_CIDR": "10.42.76.0/24",
+    "DNS_SERVERS": "1.1.1.1,8.8.8.8",
+}
+
+KEYS_ORDER = list(DEFAULTS.keys())
+
+
+def find_cli() -> str:
+    for path in SOFTAP_CLI_CANDIDATES:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return "mt7601u-softap"
+
+
+def run_cmd(cmd, timeout=5):
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+        )
+        return res.returncode, res.stdout, res.stderr
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def load_shell_env(path: Path, keys) -> dict:
+    data = {}
+    if not path.is_file():
+        return data
+    # Use bash to evaluate bash-escaped assignments (printf %q) safely.
+    var_dump = "\n".join(f'printf "{k}=%s\\0" "${{{k}-}}"' for k in keys)
+    script = f'set -a; source {shlex.quote(str(path))} 2>/dev/null; {var_dump}'
+    rc, out, _ = run_cmd(["bash", "-c", script], timeout=3)
+    if rc == 0 and out:
+        for chunk in out.split("\0"):
+            if "=" in chunk:
+                k, v = chunk.split("=", 1)
+                data[k] = v
+    return data
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULTS)
+    loaded = load_shell_env(CONF_FILE, KEYS_ORDER)
+    for k, v in loaded.items():
+        if k in cfg and (v != "" or k == "COUNTRY"):
+            cfg[k] = v
+    return cfg
+
+
+def save_config(cfg: dict) -> tuple[bool, str]:
+    ssid = cfg.get("SSID", "").strip()
+    pw = cfg.get("PASSPHRASE", "")
+    mode = cfg.get("MODE", "concurrent")
+    chan = cfg.get("CHANNEL", "auto").strip()
+    ap_ip = cfg.get("AP_IP", "10.42.76.1").strip()
+
+    if not ssid or len(ssid.encode("utf-8")) > 32:
+        return False, "SSID harus 1–32 byte."
+    if not (8 <= len(pw) <= 63):
+        return False, f"Password WPA2 harus 8–63 karakter (saat ini {len(pw)})."
+    if mode not in ("concurrent", "ap-only"):
+        return False, "Mode harus 'concurrent' atau 'ap-only'."
+    if chan != "auto":
+        if not chan.isdigit() or not (1 <= int(chan) <= 13):
+            return False, "Channel harus 'auto' atau angka 1–13."
+    try:
+        ip_obj = ipaddress.IPv4Address(ap_ip)
+        octets = str(ip_obj).split(".")
+        if octets[3] in ("0", "255"):
+            return False, "AP IP tidak boleh berakhiran .0 atau .255."
+        prefix = ".".join(octets[:3])
+        cfg["AP_IP"] = str(ip_obj)
+        cfg["SUBNET_CIDR"] = f"{prefix}.0/24"
+        cfg["DHCP_START"] = f"{prefix}.10"
+        cfg["DHCP_END"] = f"{prefix}.100"
+    except ValueError:
+        return False, f"AP IP tidak valid: {ap_ip}"
+
+    lines = ["# Konfigurasi mt7601u-softap (permissions 600)"]
+    for k in KEYS_ORDER:
+        lines.append(f"{k}={shlex.quote(str(cfg.get(k, DEFAULTS[k])))}")
+    content = "\n".join(lines) + "\n"
+
+    try:
+        old_umask = os.umask(0o077)
+        try:
+            CONF_FILE.write_text(content, encoding="utf-8")
+            os.chmod(CONF_FILE, 0o600)
+        finally:
+            os.umask(old_umask)
+        return True, f"Konfigurasi tersimpan ke {CONF_FILE}"
+    except Exception as exc:
+        return False, f"Gagal menyimpan config: {exc}"
+
+
+def human_bytes(n: int) -> str:
+    val = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0:
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} PB"
+
+
+def human_duration(sec: int) -> str:
+    if sec < 60:
+        return f"{sec}s"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m}m {s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m"
+
+
+def signal_bars(dbm: int | None) -> str:
+    if dbm is None:
+        return "----"
+    if dbm >= -55:
+        return "▂▄▆█"
+    if dbm >= -67:
+        return "▂▄▆░"
+    if dbm >= -78:
+        return "▂▄░░"
+    return "▂░░░"
+
+
+def pid_alive(pidfile: Path) -> int | None:
+    try:
+        pid = int(pidfile.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except Exception:
+        return None
+
+
+def detect_mt7601u_iface(ap_iface="ap0") -> str:
+    net_dir = Path("/sys/class/net")
+    fallback = ""
+    if not net_dir.is_dir():
+        return ""
+    for item in sorted(net_dir.iterdir()):
+        drv_link = item / "device" / "driver"
+        if not drv_link.is_symlink():
+            continue
+        try:
+            if drv_link.resolve().name != "mt7601u":
+                continue
+        except OSError:
+            continue
+        name = item.name
+        rc, out, _ = run_cmd(["iw", "dev", name, "info"], timeout=2)
+        if rc == 0 and re.search(r"type\s+managed", out):
+            return name
+        if name != ap_iface:
+            fallback = name
+    return fallback
+
+
+def list_network_interfaces() -> list[str]:
+    res = ["auto"]
+    net_dir = Path("/sys/class/net")
+    if net_dir.is_dir():
+        for item in sorted(net_dir.iterdir()):
+            name = item.name
+            if name in ("lo", "ap0") or name.startswith(("br-", "docker", "veth", "lerd")):
+                continue
+            res.append(name)
+    res.append("none")
+    return res
+
+
+def gather_status(cfg: dict) -> dict:
+    st = {
+        "sta_iface": "",
+        "phy": "",
+        "driver_path": "",
+        "capability": "unknown",
+        "sta_connected": False,
+        "sta_ssid": "-",
+        "sta_channel": "-",
+        "sta_freq": "-",
+        "sta_signal": None,
+        "sta_tx_rate": "-",
+        "sta_rx_rate": "-",
+        "active": False,
+        "active_mode": cfg.get("MODE", "concurrent"),
+        "active_ssid": cfg.get("SSID", ""),
+        "active_ap_iface": cfg.get("AP_IFACE", "ap0"),
+        "active_ap_ip": cfg.get("AP_IP", "10.42.76.1"),
+        "active_channel": "-",
+        "active_upstream": "-",
+        "hostapd_pid": pid_alive(HOSTAPD_PID),
+        "dnsmasq_pid": pid_alive(DNSMASQ_PID),
+        "clients": [],
+    }
+
+    sta_dev = cfg.get("STA_IFACE", "auto")
+    if sta_dev == "auto":
+        sta_dev = detect_mt7601u_iface(cfg.get("AP_IFACE", "ap0"))
+    st["sta_iface"] = sta_dev
+
+    rc, out, _ = run_cmd(["modinfo", "-F", "filename", "mt7601u"], timeout=2)
+    if rc == 0:
+        st["driver_path"] = out.strip()
+
+    if sta_dev:
+        rc, info_out, _ = run_cmd(["iw", "dev", sta_dev, "info"], timeout=2)
+        if rc == 0:
+            m_phy = re.search(r"wiphy\s+(\d+)", info_out)
+            if m_phy:
+                st["phy"] = f"phy{m_phy.group(1)}"
+            m_ch = re.search(r"channel\s+(\d+)\s+\((\d+)\s+MHz\)", info_out)
+            if m_ch:
+                st["sta_channel"] = m_ch.group(1)
+                st["sta_freq"] = f"{m_ch.group(2)} MHz"
+
+        if st["phy"]:
+            rc, phy_out, _ = run_cmd(["iw", "phy", st["phy"], "info"], timeout=2)
+            if rc == 0:
+                if "valid interface combinations" in phy_out:
+                    st["capability"] = "concurrent"
+                elif re.search(r"^\s+\* AP$", phy_out, re.M):
+                    st["capability"] = "ap-only"
+                else:
+                    st["capability"] = "stock"
+
+        rc, link_out, _ = run_cmd(["iw", "dev", sta_dev, "link"], timeout=2)
+        if rc == 0 and "Connected to" in link_out:
+            st["sta_connected"] = True
+            m = re.search(r"SSID:\s*(.+)", link_out)
+            if m:
+                st["sta_ssid"] = m.group(1).strip()
+            m = re.search(r"signal:\s*(-?\d+)\s*dBm", link_out)
+            if m:
+                st["sta_signal"] = int(m.group(1))
+            m = re.search(r"tx bitrate:\s*([^\n]+)", link_out)
+            if m:
+                st["sta_tx_rate"] = m.group(1).strip()
+            m = re.search(r"rx bitrate:\s*([^\n]+)", link_out)
+            if m:
+                st["sta_rx_rate"] = m.group(1).strip()
+
+    state_keys = [
+        "ACTIVE_MODE",
+        "ACTIVE_STA_IFACE",
+        "ACTIVE_AP_IFACE",
+        "ACTIVE_UPSTREAM",
+        "ACTIVE_CHANNEL",
+        "ACTIVE_SSID",
+        "ACTIVE_AP_IP",
+    ]
+    if STATE_FILE.is_file():
+        senv = load_shell_env(STATE_FILE, state_keys)
+        st["active_mode"] = senv.get("ACTIVE_MODE", st["active_mode"])
+        st["active_ap_iface"] = senv.get("ACTIVE_AP_IFACE", st["active_ap_iface"])
+        st["active_upstream"] = senv.get("ACTIVE_UPSTREAM", "-")
+        st["active_channel"] = senv.get("ACTIVE_CHANNEL", "-")
+        st["active_ssid"] = senv.get("ACTIVE_SSID", st["active_ssid"])
+        st["active_ap_ip"] = senv.get("ACTIVE_AP_IP", st["active_ap_ip"])
+        st["active"] = bool(st["hostapd_pid"] or st["dnsmasq_pid"])
+
+    # Parse leases
+    leases = {}
+    if DNSMASQ_LEASES.is_file():
+        try:
+            for line in DNSMASQ_LEASES.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) >= 4:
+                    mac = parts[1].lower()
+                    ip = parts[2]
+                    host = parts[3] if parts[3] != "*" else "-"
+                    leases[mac] = (ip, host)
+        except Exception:
+            pass
+
+    # Parse connected stations
+    ap_dev = st["active_ap_iface"]
+    if st["active"] and ap_dev:
+        rc, dump_out, _ = run_cmd(["iw", "dev", ap_dev, "station", "dump"], timeout=2)
+        if rc == 0 and dump_out.strip():
+            cur = None
+            for line in dump_out.splitlines():
+                m_sta = re.match(r"^Station\s+([0-9a-fA-F:]{17})", line)
+                if m_sta:
+                    if cur:
+                        st["clients"].append(cur)
+                    mac = m_sta.group(1).lower()
+                    ip, host = leases.get(mac, ("-", "-"))
+                    cur = {
+                        "mac": mac,
+                        "ip": ip,
+                        "host": host,
+                        "signal": None,
+                        "tx_rate": "-",
+                        "rx_rate": "-",
+                        "tx_bytes": 0,
+                        "rx_bytes": 0,
+                        "uptime": 0,
+                    }
+                    continue
+                if not cur:
+                    continue
+                if m := re.search(r"signal:\s*(-?\d+)", line):
+                    cur["signal"] = int(m.group(1))
+                elif m := re.search(r"tx bitrate:\s*([0-9.]+)\s*MBit/s", line):
+                    cur["tx_rate"] = f"{m.group(1)}M"
+                elif m := re.search(r"rx bitrate:\s*([0-9.]+)\s*MBit/s", line):
+                    cur["rx_rate"] = f"{m.group(1)}M"
+                elif m := re.search(r"tx bytes:\s*(\d+)", line):
+                    cur["tx_bytes"] = int(m.group(1))
+                elif m := re.search(r"rx bytes:\s*(\d+)", line):
+                    cur["rx_bytes"] = int(m.group(1))
+                elif m := re.search(r"connected time:\s*(\d+)\s*seconds", line):
+                    cur["uptime"] = int(m.group(1))
+            if cur:
+                st["clients"].append(cur)
+
+    return st
+
+
+def wifi_qr_escape(s: str) -> str:
+    return re.sub(r'([\\;,:"])', r"\\\1", s)
+
+
+def generate_wifi_qr(ssid: str, password: str) -> tuple[bool, list[str]]:
+    if not shutil.which("qrencode"):
+        return False, ["Tool 'qrencode' tidak terpasang.", "Install dengan: sudo pacman -S qrencode"]
+    payload = f"WIFI:T:WPA;S:{wifi_qr_escape(ssid)};P:{wifi_qr_escape(password)};;"
+    rc, out, err = run_cmd(["qrencode", "-t", "UTF8", "-m", "1", payload], timeout=3)
+    if rc != 0 or not out.strip():
+        return False, [f"qrencode error: {err.strip()}"]
+    return True, out.splitlines()
+
+
+def read_log_lines(tab: int, max_lines: int = 120) -> list[str]:
+    if tab == 0:
+        if HOSTAPD_LOG.is_file():
+            try:
+                return HOSTAPD_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
+            except Exception as exc:
+                return [f"Error membaca hostapd.log: {exc}"]
+        return ["(Belum ada log hostapd — hotspot belum dijalankan)"]
+    if tab == 1:
+        if DNSMASQ_LOG.is_file():
+            try:
+                return DNSMASQ_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-max_lines:]
+            except Exception as exc:
+                return [f"Error membaca dnsmasq.log: {exc}"]
+        return ["(Belum ada log dnsmasq — hotspot belum dijalankan)"]
+    rc, out, _ = run_cmd(["journalctl", "-k", "-n", "120", "--no-pager"], timeout=3)
+    if rc == 0:
+        filtered = [ln for ln in out.splitlines() if re.search(r"mt7601|ap0|wlan0|cfg80211|mac80211", ln, re.I)]
+        return filtered[-max_lines:] if filtered else ["(Tidak ada pesan kernel mt7601u terbaru)"]
+    return ["(Gagal membaca journalctl -k)"]
+
+
+class SoftAPTUI:
+    def __init__(self, stdscr):
+        self.stdscr = stdscr
+        self.cli = find_cli()
+        self.cfg = load_config()
+        self.status = gather_status(self.cfg)
+        self.show_pass = False
+        self.selected_action = 0
+        self.toast = ""
+        self.toast_is_err = False
+        self.toast_until = 0.0
+        self.last_refresh = time.monotonic()
+
+        self.actions = [
+            ("toggle", "S", "Start / Stop Hotspot"),
+            ("restart", "R", "Restart Hotspot"),
+            ("edit", "E", "Edit Pengaturan (SSID / Password / Mode / Channel)"),
+            ("qr", "Q", "Tampilkan QR Code Wi-Fi (Scan dari HP)"),
+            ("logs", "L", "Lihat Log (hostapd / dnsmasq / kernel)"),
+            ("quit", "X", "Keluar (Hotspot tetap jalan di background)"),
+        ]
+
+        curses.curs_set(0)
+        curses.use_default_colors()
+        curses.start_color()
+        curses.init_pair(1, curses.COLOR_CYAN, -1)       # Accent / borders
+        curses.init_pair(2, curses.COLOR_GREEN, -1)      # OK / Online
+        curses.init_pair(3, curses.COLOR_YELLOW, -1)     # Warn / Offline
+        curses.init_pair(4, curses.COLOR_RED, -1)        # Error
+        curses.init_pair(5, curses.COLOR_BLACK, curses.COLOR_CYAN)    # Header / highlight
+        curses.init_pair(6, curses.COLOR_BLACK, curses.COLOR_GREEN)   # Online badge
+        curses.init_pair(7, curses.COLOR_BLACK, curses.COLOR_YELLOW)  # Offline badge
+        curses.init_pair(8, curses.COLOR_WHITE, -1)      # Normal bold
+        curses.init_pair(9, curses.COLOR_MAGENTA, -1)    # Special accent
+
+        self.stdscr.timeout(300)
+
+    def set_toast(self, msg: str, is_err: bool = False, duration: float = 5.0):
+        self.toast = msg
+        self.toast_is_err = is_err
+        self.toast_until = time.monotonic() + duration
+
+    def safe_add(self, y: int, x: int, text: str, attr: int = 0, max_w: int | None = None):
+        h, w = self.stdscr.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        avail = w - x - (1 if y == h - 1 else 0)
+        if max_w is not None:
+            avail = min(avail, max_w)
+        if avail <= 0:
+            return
+        if len(text) > avail:
+            text = text[: max(0, avail - 1)] + ("…" if avail > 1 else "")
+        try:
+            self.stdscr.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+
+    def draw_box(self, y: int, x: int, h: int, w: int, title: str = "", color: int = 1):
+        mh, mw = self.stdscr.getmaxyx()
+        if h < 2 or w < 4 or y >= mh or x >= mw:
+            return
+        h = min(h, mh - y)
+        w = min(w, mw - x)
+        attr = curses.color_pair(color)
+        self.safe_add(y, x, "╭" + "─" * (w - 2) + "╮", attr)
+        for row in range(y + 1, y + h - 1):
+            self.safe_add(row, x, "│", attr)
+            self.safe_add(row, x + w - 1, "│", attr)
+        self.safe_add(y + h - 1, x, "╰" + "─" * (w - 2) + "╯", attr)
+        if title and w > 6:
+            t = f" {title} "
+            self.safe_add(y, x + 2, t, curses.color_pair(color) | curses.A_BOLD, max_w=w - 4)
+
+    def draw_dashboard(self):
+        self.stdscr.erase()
+        h, w = self.stdscr.getmaxyx()
+
+        if h < 18 or w < 64:
+            self.safe_add(1, 2, "Terminal terlalu kecil (minimal 64x18).", curses.color_pair(3) | curses.A_BOLD)
+            self.safe_add(2, 2, f"Ukuran sekarang: {w}x{h}. Perbesar jendela terminal.", curses.color_pair(8))
+            self.stdscr.refresh()
+            return
+
+        # Header bar
+        self.safe_add(0, 0, " " * w, curses.color_pair(5))
+        self.safe_add(0, 2, "MT7601U SoftAP Control Center", curses.color_pair(5) | curses.A_BOLD)
+
+        if self.status["active"]:
+            badge = " ● ONLINE "
+            badge_attr = curses.color_pair(6) | curses.A_BOLD
+        else:
+            badge = " ○ OFFLINE "
+            badge_attr = curses.color_pair(7) | curses.A_BOLD
+
+        mode_label = (self.status["active_mode"] if self.status["active"] else self.cfg["MODE"]).upper()
+        mode_text = f" [{mode_label}] "
+        right_x = max(34, w - len(badge) - len(mode_text) - 2)
+        self.safe_add(0, right_x, mode_text, curses.color_pair(5) | curses.A_BOLD)
+        self.safe_add(0, right_x + len(mode_text), badge, badge_attr)
+
+        # Top split: Left = Hotspot Info, Right = Adapter & Uplink
+        top_y = 2
+        top_h = 9
+        left_w = max(34, w // 2)
+        right_x_box = left_w + 1
+        right_w = w - right_x_box - 1
+
+        # Left Box: Hotspot Config & State
+        self.draw_box(top_y, 1, top_h, left_w - 1, "Hotspot (SoftAP)", 2 if self.status["active"] else 1)
+        ssid_show = self.status["active_ssid"] if self.status["active"] else self.cfg["SSID"]
+        pw_raw = self.cfg["PASSPHRASE"]
+        pw_show = pw_raw if self.show_pass else "•" * min(len(pw_raw), 16) + "  (P=lihat)"
+        ap_iface = self.status["active_ap_iface"] if self.status["active"] else self.cfg["AP_IFACE"]
+        ap_ip = self.status["active_ap_ip"] if self.status["active"] else self.cfg["AP_IP"]
+        ch_show = (
+            f"Channel {self.status['active_channel']} (2.4 GHz)"
+            if self.status["active"]
+            else f"{self.cfg['CHANNEL']} (ikut STA: ch {self.status['sta_channel']})"
+            if self.cfg["MODE"] == "concurrent"
+            else f"Channel {self.cfg['CHANNEL']}"
+        )
+        hp_str = f"RUNNING (PID {self.status['hostapd_pid']})" if self.status["hostapd_pid"] else "STOPPED"
+        dn_str = f"RUNNING (PID {self.status['dnsmasq_pid']})" if self.status["dnsmasq_pid"] else "STOPPED"
+
+        rows_left = [
+            ("SSID      :", ssid_show, curses.A_BOLD),
+            ("Password  :", pw_show, curses.color_pair(9) if self.show_pass else 0),
+            ("Security  :", "WPA2-PSK (AES-CCMP)", 0),
+            ("Channel   :", ch_show, 0),
+            ("AP Iface  :", f"{ap_iface} ({ap_ip}/24)", 0),
+            ("hostapd   :", hp_str, curses.color_pair(2) if self.status["hostapd_pid"] else curses.color_pair(3)),
+            ("dnsmasq   :", dn_str, curses.color_pair(2) if self.status["dnsmasq_pid"] else curses.color_pair(3)),
+        ]
+        for idx, (lbl, val, attr) in enumerate(rows_left):
+            self.safe_add(top_y + 1 + idx, 3, lbl, curses.color_pair(1))
+            self.safe_add(top_y + 1 + idx, 15, val, attr, max_w=left_w - 17)
+
+        # Right Box: Adapter & Uplink STA
+        self.draw_box(top_y, right_x_box, top_h, right_w, "Adapter & Uplink Wi-Fi", 1)
+        cap_map = {
+            "concurrent": ("AP + Concurrent STA+AP", curses.color_pair(2) | curses.A_BOLD),
+            "ap-only": ("AP-only (tanpa concurrent)", curses.color_pair(3)),
+            "stock": ("Stock driver (belum dipatch!)", curses.color_pair(4) | curses.A_BOLD),
+            "unknown": ("Adapter tidak terdeteksi", curses.color_pair(4)),
+        }
+        cap_txt, cap_attr = cap_map[self.status["capability"]]
+        sta_link = (
+            f"{self.status['sta_ssid']} (ch {self.status['sta_channel']}, {self.status['sta_freq']})"
+            if self.status["sta_connected"]
+            else "Tidak tersambung"
+        )
+        sig_txt = (
+            f"{signal_bars(self.status['sta_signal'])} {self.status['sta_signal']} dBm"
+            if self.status["sta_signal"] is not None
+            else "-"
+        )
+        up_txt = self.status["active_upstream"] if self.status["active"] else self.cfg["UPSTREAM_IFACE"]
+
+        rows_right = [
+            ("Adapter   :", f"{self.status['sta_iface'] or '-'} ({self.status['phy'] or '-'})", curses.A_BOLD),
+            ("Driver    :", cap_txt, cap_attr),
+            ("Uplink    :", sta_link, curses.color_pair(2) if self.status["sta_connected"] else curses.color_pair(3)),
+            ("Sinyal    :", sig_txt, curses.color_pair(2) if (self.status["sta_signal"] or -99) > -65 else curses.color_pair(3)),
+            ("TX Rate   :", self.status["sta_tx_rate"], 0),
+            ("RX Rate   :", self.status["sta_rx_rate"], 0),
+            ("Share Net :", f"NAT via {up_txt}", 0),
+        ]
+        for idx, (lbl, val, attr) in enumerate(rows_right):
+            self.safe_add(top_y + 1 + idx, right_x_box + 2, lbl, curses.color_pair(1))
+            self.safe_add(top_y + 1 + idx, right_x_box + 14, val, attr, max_w=right_w - 16)
+
+        # Middle Box: Connected Clients
+        mid_y = top_y + top_h
+        action_h = len(self.actions) + 2
+        footer_h = 2
+        mid_h = max(5, h - mid_y - action_h - footer_h)
+        clients = self.status["clients"]
+        self.draw_box(mid_y, 1, mid_h, w - 2, f"Perangkat Tersambung ({len(clients)})", 1)
+
+        hdr = f"{'HOSTNAME':<18} {'IP ADDRESS':<15} {'MAC ADDRESS':<17} {'SINYAL':<12} {'TX/RX':<13} {'TRAFFIC':<15} {'UPTIME'}"
+        self.safe_add(mid_y + 1, 3, hdr, curses.color_pair(1) | curses.A_BOLD, max_w=w - 6)
+
+        max_rows = mid_h - 3
+        if not clients:
+            msg = (
+                "Belum ada HP/perangkat tersambung. Tekan [Q] untuk scan QR Code Wi-Fi."
+                if self.status["active"]
+                else "Hotspot belum aktif. Tekan [S] untuk menyalakan SoftAP."
+            )
+            self.safe_add(mid_y + 2, 3, msg, curses.color_pair(3), max_w=w - 6)
+        else:
+            for i, cl in enumerate(clients[:max_rows]):
+                sig = f"{signal_bars(cl['signal'])} {cl['signal']}dBm" if cl["signal"] is not None else "-"
+                rates = f"{cl['tx_rate']}/{cl['rx_rate']}"
+                traf = f"{human_bytes(cl['tx_bytes'])}/{human_bytes(cl['rx_bytes'])}"
+                up = human_duration(cl["uptime"])
+                line = f"{cl['host']:<18.18} {cl['ip']:<15.15} {cl['mac']:<17.17} {sig:<12.12} {rates:<13.13} {traf:<15.15} {up}"
+                self.safe_add(mid_y + 2 + i, 3, line, curses.color_pair(2), max_w=w - 6)
+
+        # Action Menu Box
+        act_y = mid_y + mid_h
+        self.draw_box(act_y, 1, action_h, w - 2, "Menu Kontrol (↑/↓ + Enter atau tekan tombol huruf)", 1)
+        for idx, (aid, key, label) in enumerate(self.actions):
+            if aid == "toggle":
+                label = "Matikan Hotspot (Stop SoftAP)" if self.status["active"] else "Nyalakan Hotspot (Start SoftAP)"
+            row_y = act_y + 1 + idx
+            selected = idx == self.selected_action
+            prefix = "▸ " if selected else "  "
+            line = f"{prefix}[{key}] {label}"
+            if selected:
+                self.safe_add(row_y, 3, " " * (w - 6), curses.color_pair(5))
+                self.safe_add(row_y, 3, line, curses.color_pair(5) | curses.A_BOLD, max_w=w - 6)
+            else:
+                k_attr = curses.color_pair(2 if (aid == "toggle" and not self.status["active"]) else 3 if aid == "toggle" else 1) | curses.A_BOLD
+                self.safe_add(row_y, 3, f"  [{key}] ", k_attr)
+                self.safe_add(row_y, 9, label, 0, max_w=w - 12)
+
+        # Toast / Footer bar
+        foot_y = h - 2
+        if self.toast and time.monotonic() < self.toast_until:
+            t_attr = curses.color_pair(4 if self.toast_is_err else 2) | curses.A_BOLD
+            self.safe_add(foot_y, 2, self.toast, t_attr, max_w=w - 4)
+        else:
+            self.safe_add(
+                foot_y,
+                2,
+                "Auto-refresh tiap 2 detik  |  [P] Lihat/Sembunyi Password  |  [Space] Refresh  |  [X] Keluar",
+                curses.color_pair(1),
+                max_w=w - 4,
+            )
+
+        self.stdscr.refresh()
+
+    def show_busy_overlay(self, message: str):
+        h, w = self.stdscr.getmaxyx()
+        bw = min(w - 4, max(44, len(message) + 10))
+        bh = 5
+        by = max(1, (h - bh) // 2)
+        bx = max(1, (w - bw) // 2)
+        for r in range(by, by + bh):
+            self.safe_add(r, bx, " " * bw, 0)
+        self.draw_box(by, bx, bh, bw, "Memproses...", 3)
+        self.safe_add(by + 2, bx + 3, message, curses.color_pair(3) | curses.A_BOLD, max_w=bw - 6)
+        self.stdscr.refresh()
+
+    def show_message_modal(self, title: str, lines: list[str], is_err: bool = False):
+        h, w = self.stdscr.getmaxyx()
+        bw = min(w - 4, max(54, max((len(l) for l in lines), default=30) + 6))
+        bh = min(h - 4, max(7, len(lines) + 5))
+        by = max(1, (h - bh) // 2)
+        bx = max(1, (w - bw) // 2)
+
+        self.stdscr.timeout(-1)
+        while True:
+            for r in range(by, by + bh):
+                self.safe_add(r, bx, " " * bw, 0)
+            self.draw_box(by, bx, bh, bw, title, 4 if is_err else 2)
+            for idx, ln in enumerate(lines[: bh - 4]):
+                self.safe_add(by + 1 + idx, bx + 2, ln, 0, max_w=bw - 4)
+            self.safe_add(by + bh - 2, bx + 2, "Tekan Enter / Esc untuk menutup.", curses.color_pair(1))
+            self.stdscr.refresh()
+            ch = self.stdscr.getch()
+            if ch in (10, 13, 27, ord("q"), ord("Q"), ord(" ")):
+                break
+        self.stdscr.timeout(300)
+
+    def run_cli_action(self, subcmd: str, label: str):
+        self.show_busy_overlay(label)
+        rc, out, err = run_cmd([self.cli, subcmd], timeout=25)
+        self.cfg = load_config()
+        self.status = gather_status(self.cfg)
+        if rc == 0:
+            self.set_toast(f"[OK] {label} berhasil!", is_err=False)
+        else:
+            # Strip ANSI codes for clean modal display
+            clean = re.sub(r"\x1b\[[0-9;]*m", "", (out + "\n" + err)).strip()
+            lines = [ln for ln in clean.splitlines() if ln.strip()][-16:]
+            self.show_message_modal(f"Gagal: {subcmd}", lines or ["Perintah gagal tanpa output."], is_err=True)
+            self.set_toast(f"[ERR] {subcmd} gagal (lihat log dengan [L]).", is_err=True)
+
+    def prompt_text_input(self, title: str, current: str, hint: str = "") -> str | None:
+        h, w = self.stdscr.getmaxyx()
+        bw = min(w - 4, 62)
+        bh = 8
+        by = max(1, (h - bh) // 2)
+        bx = max(1, (w - bw) // 2)
+
+        buf = list(current)
+        pos = len(buf)
+        curses.curs_set(1)
+        self.stdscr.timeout(-1)
+
+        try:
+            while True:
+                for r in range(by, by + bh):
+                    self.safe_add(r, bx, " " * bw, 0)
+                self.draw_box(by, bx, bh, bw, title, 1)
+                if hint:
+                    self.safe_add(by + 1, bx + 2, hint, curses.color_pair(3), max_w=bw - 4)
+
+                field_w = bw - 6
+                text = "".join(buf)
+                offset = max(0, pos - field_w + 1)
+                vis = text[offset : offset + field_w]
+                self.safe_add(by + 3, bx + 3, " " * field_w, curses.color_pair(5))
+                self.safe_add(by + 3, bx + 3, vis, curses.color_pair(5) | curses.A_BOLD)
+                self.safe_add(by + 5, bx + 2, "[Enter] Simpan   [Esc] Batal   [Ctrl+U] Hapus semua", curses.color_pair(1), max_w=bw - 4)
+                try:
+                    self.stdscr.move(by + 3, bx + 3 + (pos - offset))
+                except curses.error:
+                    pass
+                self.stdscr.refresh()
+
+                ch = self.stdscr.getch()
+                if ch in (10, 13):
+                    return "".join(buf)
+                if ch == 27:
+                    return None
+                if ch == 21:  # Ctrl+U
+                    buf.clear()
+                    pos = 0
+                elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                    if pos > 0:
+                        buf.pop(pos - 1)
+                        pos -= 1
+                elif ch == curses.KEY_DC:
+                    if pos < len(buf):
+                        buf.pop(pos)
+                elif ch == curses.KEY_LEFT:
+                    pos = max(0, pos - 1)
+                elif ch == curses.KEY_RIGHT:
+                    pos = min(len(buf), pos + 1)
+                elif ch == curses.KEY_HOME:
+                    pos = 0
+                elif ch == curses.KEY_END:
+                    pos = len(buf)
+                elif 32 <= ch <= 126:
+                    buf.insert(pos, chr(ch))
+                    pos += 1
+        finally:
+            curses.curs_set(0)
+            self.stdscr.timeout(300)
+
+    def edit_settings_modal(self):
+        draft = dict(self.cfg)
+        ifaces = list_network_interfaces()
+        channels = ["auto"] + [str(c) for c in range(1, 12)]
+
+        fields = [
+            ("SSID", "Nama Hotspot (SSID)", "text", "Maksimal 32 karakter."),
+            ("PASSPHRASE", "Password WPA2", "text", "Minimal 8 karakter, maksimal 63 karakter."),
+            ("MODE", "Mode Operasi", "cycle", ["concurrent", "ap-only"]),
+            ("CHANNEL", "Channel Wi-Fi (2.4GHz)", "cycle", channels),
+            ("UPSTREAM_IFACE", "Upstream Internet", "cycle", ifaces),
+            ("AP_IP", "Gateway IP Hotspot", "text", "Subnet /24 otomatis disesuaikan (mis. 10.42.76.1)."),
+            ("DNS_SERVERS", "DNS Upstream", "text", "Pisahkan dengan koma (mis. 1.1.1.1,8.8.8.8)."),
+            ("_SAVE", "Simpan Pengaturan", "button", ""),
+            ("_CANCEL", "Batal & Kembali", "button", ""),
+        ]
+
+        sel = 0
+        err_msg = ""
+        self.stdscr.timeout(-1)
+
+        while True:
+            self.stdscr.erase()
+            h, w = self.stdscr.getmaxyx()
+            bw = min(w - 4, 74)
+            bh = min(h - 2, len(fields) + 9)
+            by = max(1, (h - bh) // 2)
+            bx = max(1, (w - bw) // 2)
+
+            self.draw_box(by, bx, bh, bw, "Pengaturan MT7601U SoftAP", 1)
+            self.safe_add(
+                by + 1,
+                bx + 2,
+                "Gunakan ↑/↓ untuk memilih, Enter/←/→ untuk mengubah nilai.",
+                curses.color_pair(1),
+                max_w=bw - 4,
+            )
+
+            for idx, (key, label, ftype, meta) in enumerate(fields):
+                ry = by + 3 + idx
+                if ry >= by + bh - 3:
+                    break
+                is_sel = idx == sel
+                if ftype == "button":
+                    txt = f"  [ {label} ]"
+                    if is_sel:
+                        attr = curses.color_pair(6 if key == "_SAVE" else 7) | curses.A_BOLD
+                    else:
+                        attr = curses.color_pair(2 if key == "_SAVE" else 3) | curses.A_BOLD
+                    self.safe_add(ry, bx + 2, txt, attr)
+                else:
+                    val = str(draft.get(key, ""))
+                    if ftype == "cycle":
+                        val_disp = f"◀ {val} ▶"
+                    else:
+                        val_disp = val
+                    if is_sel:
+                        self.safe_add(ry, bx + 2, " " * (bw - 4), curses.color_pair(5))
+                        self.safe_add(ry, bx + 3, f"{label:<24}: {val_disp}", curses.color_pair(5) | curses.A_BOLD, max_w=bw - 6)
+                    else:
+                        self.safe_add(ry, bx + 3, f"{label:<24}: ", curses.color_pair(1))
+                        self.safe_add(ry, bx + 29, val_disp, curses.A_BOLD, max_w=bw - 31)
+
+            if err_msg:
+                self.safe_add(by + bh - 3, bx + 2, f"[ERR] {err_msg}", curses.color_pair(4) | curses.A_BOLD, max_w=bw - 4)
+            elif draft["MODE"] == "concurrent":
+                self.safe_add(
+                    by + bh - 3,
+                    bx + 2,
+                    "Info: Mode concurrent otomatis mengikuti channel Wi-Fi STA (wlan0).",
+                    curses.color_pair(3),
+                    max_w=bw - 4,
+                )
+
+            self.safe_add(by + bh - 2, bx + 2, "[Enter] Edit/Pilih   [Ctrl+S] Simpan   [Esc] Batal", curses.color_pair(1), max_w=bw - 4)
+            self.stdscr.refresh()
+
+            ch = self.stdscr.getch()
+            key, label, ftype, meta = fields[sel]
+            err_msg = ""
+
+            if ch == 27:
+                break
+            elif ch in (curses.KEY_UP, ord("k")):
+                sel = (sel - 1) % len(fields)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                sel = (sel + 1) % len(fields)
+            elif ch == 19:  # Ctrl+S
+                ok, msg = save_config(draft)
+                if ok:
+                    self.cfg = draft
+                    self.set_toast(f"[OK] {msg}")
+                    if self.status["active"]:
+                        self.ask_restart_after_save()
+                    break
+                err_msg = msg
+            elif ftype == "cycle" and ch in (curses.KEY_LEFT, curses.KEY_RIGHT, ord(" "), 10, 13):
+                opts = list(meta)
+                cur = draft.get(key, opts[0])
+                if cur not in opts:
+                    opts.insert(0, cur)
+                i = opts.index(cur)
+                step = -1 if ch == curses.KEY_LEFT else 1
+                draft[key] = opts[(i + step) % len(opts)]
+            elif ch in (10, 13):
+                if key == "_CANCEL":
+                    break
+                if key == "_SAVE":
+                    ok, msg = save_config(draft)
+                    if ok:
+                        self.cfg = draft
+                        self.set_toast(f"[OK] {msg}")
+                        if self.status["active"]:
+                            self.ask_restart_after_save()
+                        break
+                    err_msg = msg
+                elif ftype == "text":
+                    new_val = self.prompt_text_input(label, str(draft.get(key, "")), str(meta))
+                    if new_val is not None:
+                        draft[key] = new_val
+
+        self.stdscr.timeout(300)
+
+    def ask_restart_after_save(self):
+        h, w = self.stdscr.getmaxyx()
+        bw = min(w - 4, 58)
+        bh = 6
+        by = max(1, (h - bh) // 2)
+        bx = max(1, (w - bw) // 2)
+        self.stdscr.timeout(-1)
+        for r in range(by, by + bh):
+            self.safe_add(r, bx, " " * bw, 0)
+        self.draw_box(by, bx, bh, bw, "Terapkan Perubahan?", 2)
+        self.safe_add(by + 2, bx + 3, "Hotspot sedang aktif. Restart hotspot sekarang?", curses.A_BOLD, max_w=bw - 6)
+        self.safe_add(by + 4, bx + 3, "[Y / Enter] Ya, Restart     [N / Esc] Nanti saja", curses.color_pair(1), max_w=bw - 6)
+        self.stdscr.refresh()
+        ch = self.stdscr.getch()
+        self.stdscr.timeout(300)
+        if ch in (10, 13, ord("y"), ord("Y")):
+            self.run_cli_action("restart", "Me-restart hotspot dengan pengaturan baru...")
+
+    def show_qr_modal(self):
+        ssid = self.status["active_ssid"] if self.status["active"] else self.cfg["SSID"]
+        pw = self.cfg["PASSPHRASE"]
+        ok, qr_lines = generate_wifi_qr(ssid, pw)
+
+        self.stdscr.timeout(-1)
+        while True:
+            self.stdscr.erase()
+            h, w = self.stdscr.getmaxyx()
+            max_line = max((len(ln) for ln in qr_lines), default=30)
+            bw = min(w - 2, max(max_line + 6, len(ssid) + 18, 44))
+            bh = min(h - 2, len(qr_lines) + 7)
+            by = max(0, (h - bh) // 2)
+            bx = max(0, (w - bw) // 2)
+
+            self.draw_box(by, bx, bh, bw, "Scan QR Code Wi-Fi dari HP", 2 if ok else 4)
+            avail_qr = bh - 6
+            for idx, ln in enumerate(qr_lines[:avail_qr]):
+                qx = bx + max(2, (bw - len(ln)) // 2)
+                self.safe_add(by + 1 + idx, qx, ln, curses.color_pair(8) if ok else curses.color_pair(4))
+
+            if len(qr_lines) > avail_qr:
+                self.safe_add(
+                    by + bh - 5,
+                    bx + 2,
+                    "(Perbesar tinggi jendela terminal agar QR tampil penuh!)",
+                    curses.color_pair(3) | curses.A_BOLD,
+                    max_w=bw - 4,
+                )
+
+            self.safe_add(by + bh - 4, bx + 3, f"SSID     : {ssid}", curses.color_pair(2) | curses.A_BOLD, max_w=bw - 6)
+            self.safe_add(by + bh - 3, bx + 3, f"Password : {pw}", curses.color_pair(9) | curses.A_BOLD, max_w=bw - 6)
+            self.safe_add(by + bh - 2, bx + 3, "Tekan Esc / Enter / Q untuk kembali.", curses.color_pair(1), max_w=bw - 6)
+            self.stdscr.refresh()
+
+            ch = self.stdscr.getch()
+            if ch in (10, 13, 27, ord("q"), ord("Q"), ord(" ")):
+                break
+        self.stdscr.timeout(300)
+
+    def show_logs_modal(self):
+        tab = 0
+        tabs = ["[1] hostapd", "[2] dnsmasq", "[3] kernel (mt7601u)"]
+        scroll = 0
+        self.stdscr.timeout(1000)
+
+        while True:
+            lines = read_log_lines(tab, max_lines=200)
+            self.stdscr.erase()
+            h, w = self.stdscr.getmaxyx()
+            self.draw_box(0, 0, h, w, "Log Viewer (Auto-refresh 1s)", 1)
+
+            # Tab header
+            tx = 2
+            for i, name in enumerate(tabs):
+                attr = (curses.color_pair(5) | curses.A_BOLD) if i == tab else curses.color_pair(1)
+                self.safe_add(1, tx, f" {name} ", attr)
+                tx += len(name) + 3
+
+            view_h = max(1, h - 5)
+            max_scroll = max(0, len(lines) - view_h)
+            scroll = max(0, min(scroll, max_scroll))
+            start = max(0, len(lines) - view_h - scroll)
+            visible = lines[start : start + view_h]
+
+            for idx, ln in enumerate(visible):
+                attr = 0
+                if re.search(r"error|fail|err", ln, re.I):
+                    attr = curses.color_pair(4)
+                elif re.search(r"AP-ENABLED|AP-STA-CONNECTED|DHCPACK", ln):
+                    attr = curses.color_pair(2)
+                self.safe_add(3 + idx, 2, ln, attr, max_w=w - 4)
+
+            self.safe_add(
+                h - 2,
+                2,
+                "[1/2/3/Tab] Pindah Log   [↑/↓/PgUp/PgDn] Scroll   [Esc/Q] Kembali",
+                curses.color_pair(1),
+                max_w=w - 4,
+            )
+            self.stdscr.refresh()
+
+            ch = self.stdscr.getch()
+            if ch == -1:
+                continue
+            if ch in (27, ord("q"), ord("Q")):
+                break
+            elif ch == ord("1"):
+                tab, scroll = 0, 0
+            elif ch == ord("2"):
+                tab, scroll = 1, 0
+            elif ch == ord("3"):
+                tab, scroll = 2, 0
+            elif ch == 9:  # Tab
+                tab, scroll = (tab + 1) % 3, 0
+            elif ch in (curses.KEY_UP, ord("k")):
+                scroll = min(max_scroll, scroll + 1)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                scroll = max(0, scroll - 1)
+            elif ch == curses.KEY_PPAGE:
+                scroll = min(max_scroll, scroll + view_h)
+            elif ch == curses.KEY_NPAGE:
+                scroll = max(0, scroll - view_h)
+
+        self.stdscr.timeout(300)
+
+    def execute_action(self, aid: str) -> bool:
+        if aid == "toggle":
+            if self.status["active"]:
+                self.run_cli_action("stop", "Menghentikan MT7601U SoftAP...")
+            else:
+                self.run_cli_action("start", "Menyalakan MT7601U SoftAP...")
+        elif aid == "restart":
+            self.run_cli_action("restart", "Me-restart MT7601U SoftAP...")
+        elif aid == "edit":
+            self.edit_settings_modal()
+            self.status = gather_status(self.cfg)
+        elif aid == "qr":
+            self.show_qr_modal()
+        elif aid == "logs":
+            self.show_logs_modal()
+        elif aid == "quit":
+            return False
+        return True
+
+    def run(self):
+        while True:
+            now = time.monotonic()
+            if now - self.last_refresh >= 2.0:
+                self.cfg = load_config()
+                self.status = gather_status(self.cfg)
+                self.last_refresh = now
+
+            self.draw_dashboard()
+            ch = self.stdscr.getch()
+            if ch == -1 or ch == curses.KEY_RESIZE:
+                continue
+
+            if ch in (curses.KEY_UP, ord("k")):
+                self.selected_action = (self.selected_action - 1) % len(self.actions)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                self.selected_action = (self.selected_action + 1) % len(self.actions)
+            elif ch in (10, 13):
+                aid = self.actions[self.selected_action][0]
+                if not self.execute_action(aid):
+                    break
+            elif ch in (ord("s"), ord("S")):
+                self.selected_action = 0
+                self.execute_action("toggle")
+            elif ch in (ord("r"), ord("R")):
+                self.selected_action = 1
+                self.execute_action("restart")
+            elif ch in (ord("e"), ord("E")):
+                self.selected_action = 2
+                self.execute_action("edit")
+            elif ch in (ord("q"), ord("Q")):
+                self.selected_action = 3
+                self.execute_action("qr")
+            elif ch in (ord("l"), ord("L")):
+                self.selected_action = 4
+                self.execute_action("logs")
+            elif ch in (ord("p"), ord("P")):
+                self.show_pass = not self.show_pass
+            elif ch in (ord(" "), curses.KEY_F5):
+                self.cfg = load_config()
+                self.status = gather_status(self.cfg)
+                self.last_refresh = time.monotonic()
+                self.set_toast("Status diperbarui.", duration=2.0)
+            elif ch in (ord("x"), ord("X"), 27):
+                break
+
+
+def self_test():
+    cfg = load_config()
+    st = gather_status(cfg)
+    ok, qr = generate_wifi_qr(cfg["SSID"], cfg["PASSPHRASE"])
+    print(f"CLI        : {find_cli()}")
+    print(f"Config     : SSID={cfg['SSID']} MODE={cfg['MODE']} AP_IP={cfg['AP_IP']}")
+    print(f"Status     : sta={st['sta_iface']} ({st['phy']}) cap={st['capability']} active={st['active']} clients={len(st['clients'])}")
+    print(f"QR Code    : ok={ok} lines={len(qr)}")
+    return 0
+
+
+def main():
+    if "--self-test" in sys.argv:
+        sys.exit(self_test())
+
+    if os.geteuid() != 0 and "--no-sudo" not in sys.argv:
+        os.execvp("sudo", ["sudo", sys.argv[0], *sys.argv[1:]])
+
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        curses.wrapper(lambda stdscr: SoftAPTUI(stdscr).run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
