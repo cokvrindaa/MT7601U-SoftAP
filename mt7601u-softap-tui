@@ -8,8 +8,10 @@ import curses
 import ipaddress
 import os
 import re
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -446,7 +448,31 @@ class SoftAPTUI:
             curses.init_pair(7, curses.COLOR_BLACK, curses.COLOR_YELLOW)
             curses.init_pair(10, curses.COLOR_WHITE, curses.COLOR_BLACK)
 
-        self.stdscr.timeout(300)
+        self.stdscr.timeout(50)
+
+    def read_key(self, timeout_ms: int = 1000) -> int:
+        """Read a key safely; exits immediately on TTY EOF/hangup instead of spinning."""
+        try:
+            fd = sys.stdin.fileno()
+        except Exception:
+            raise SystemExit(0)
+
+        timeout_s = None if timeout_ms < 0 else (timeout_ms / 1000.0)
+        try:
+            r, _, _ = select.select([fd], [], [], timeout_s)
+        except InterruptedError:
+            return curses.KEY_RESIZE
+        except (OSError, ValueError):
+            raise SystemExit(0)
+
+        if not r:
+            return -1
+
+        ch = self.stdscr.getch()
+        if ch == -1:
+            # select() reported stdin ready but getch() returned ERR -> EOF / closed PTY
+            raise SystemExit(0)
+        return ch
 
     def set_toast(self, msg: str, is_err: bool = False, duration: float = 5.0):
         self.toast = msg
@@ -664,7 +690,6 @@ class SoftAPTUI:
         by = max(1, (h - bh) // 2)
         bx = max(1, (w - bw) // 2)
 
-        self.stdscr.timeout(-1)
         while True:
             for r in range(by, by + bh):
                 self.safe_add(r, bx, " " * bw, 0)
@@ -673,10 +698,9 @@ class SoftAPTUI:
                 self.safe_add(by + 1 + idx, bx + 2, ln, 0, max_w=bw - 4)
             self.safe_add(by + bh - 2, bx + 2, "Tekan Enter / Esc untuk menutup.", curses.color_pair(1))
             self.stdscr.refresh()
-            ch = self.stdscr.getch()
+            ch = self.read_key(-1)
             if ch in (10, 13, 27, ord("q"), ord("Q"), ord(" ")):
                 break
-        self.stdscr.timeout(300)
 
     def run_cli_action(self, subcmd: str, label: str):
         self.show_busy_overlay(label)
@@ -702,7 +726,6 @@ class SoftAPTUI:
         buf = list(current)
         pos = len(buf)
         curses.curs_set(1)
-        self.stdscr.timeout(-1)
 
         try:
             while True:
@@ -725,7 +748,7 @@ class SoftAPTUI:
                     pass
                 self.stdscr.refresh()
 
-                ch = self.stdscr.getch()
+                ch = self.read_key(-1)
                 if ch in (10, 13):
                     return "".join(buf)
                 if ch == 27:
@@ -753,7 +776,6 @@ class SoftAPTUI:
                     pos += 1
         finally:
             curses.curs_set(0)
-            self.stdscr.timeout(300)
 
     def edit_settings_modal(self):
         draft = dict(self.cfg)
@@ -774,7 +796,6 @@ class SoftAPTUI:
 
         sel = 0
         err_msg = ""
-        self.stdscr.timeout(-1)
 
         while True:
             self.stdscr.erase()
@@ -832,7 +853,7 @@ class SoftAPTUI:
             self.safe_add(by + bh - 2, bx + 2, "[Enter] Edit/Pilih   [Ctrl+S] Simpan   [Esc] Batal", curses.color_pair(1), max_w=bw - 4)
             self.stdscr.refresh()
 
-            ch = self.stdscr.getch()
+            ch = self.read_key(-1)
             key, label, ftype, meta = fields[sel]
             err_msg = ""
 
@@ -876,23 +897,19 @@ class SoftAPTUI:
                     if new_val is not None:
                         draft[key] = new_val
 
-        self.stdscr.timeout(300)
-
     def ask_restart_after_save(self):
         h, w = self.stdscr.getmaxyx()
         bw = min(w - 4, 58)
         bh = 6
         by = max(1, (h - bh) // 2)
         bx = max(1, (w - bw) // 2)
-        self.stdscr.timeout(-1)
         for r in range(by, by + bh):
             self.safe_add(r, bx, " " * bw, 0)
         self.draw_box(by, bx, bh, bw, "Terapkan Perubahan?", 2)
         self.safe_add(by + 2, bx + 3, "Hotspot sedang aktif. Restart hotspot sekarang?", curses.A_BOLD, max_w=bw - 6)
         self.safe_add(by + 4, bx + 3, "[Y / Enter] Ya, Restart     [N / Esc] Nanti saja", curses.color_pair(1), max_w=bw - 6)
         self.stdscr.refresh()
-        ch = self.stdscr.getch()
-        self.stdscr.timeout(300)
+        ch = self.read_key(-1)
         if ch in (10, 13, ord("y"), ord("Y")):
             self.run_cli_action("restart", "Me-restart hotspot dengan pengaturan baru...")
 
@@ -901,7 +918,6 @@ class SoftAPTUI:
         pw = self.cfg["PASSPHRASE"]
         ok, qr_lines = generate_wifi_qr(ssid, pw)
 
-        self.stdscr.timeout(-1)
         while True:
             self.stdscr.erase()
             h, w = self.stdscr.getmaxyx()
@@ -931,16 +947,14 @@ class SoftAPTUI:
             self.safe_add(by + bh - 2, bx + 3, "Tekan Esc / Enter / Q untuk kembali.", curses.color_pair(1), max_w=bw - 6)
             self.stdscr.refresh()
 
-            ch = self.stdscr.getch()
+            ch = self.read_key(-1)
             if ch in (10, 13, 27, ord("q"), ord("Q"), ord(" ")):
                 break
-        self.stdscr.timeout(300)
 
     def show_logs_modal(self):
         tab = 0
         tabs = ["[1] hostapd", "[2] dnsmasq", "[3] kernel (mt7601u)"]
         scroll = 0
-        self.stdscr.timeout(1000)
 
         while True:
             lines = read_log_lines(tab, max_lines=200)
@@ -978,7 +992,7 @@ class SoftAPTUI:
             )
             self.stdscr.refresh()
 
-            ch = self.stdscr.getch()
+            ch = self.read_key(1000)
             if ch == -1:
                 continue
             if ch in (27, ord("q"), ord("Q")):
@@ -1000,8 +1014,6 @@ class SoftAPTUI:
             elif ch == curses.KEY_NPAGE:
                 scroll = max(0, scroll - view_h)
 
-        self.stdscr.timeout(300)
-
     def execute_action(self, aid: str) -> bool:
         if aid == "toggle":
             if self.status["active"]:
@@ -1022,16 +1034,25 @@ class SoftAPTUI:
         return True
 
     def run(self):
+        dirty = True
         while True:
             now = time.monotonic()
             if now - self.last_refresh >= 2.0:
                 self.cfg = load_config()
                 self.status = gather_status(self.cfg)
                 self.last_refresh = now
+                dirty = True
 
-            self.draw_dashboard()
-            ch = self.stdscr.getch()
-            if ch == -1 or ch == curses.KEY_RESIZE:
+            if dirty:
+                self.draw_dashboard()
+                dirty = False
+
+            wait_ms = max(100, int((2.0 - (time.monotonic() - self.last_refresh)) * 1000))
+            ch = self.read_key(wait_ms)
+            if ch == -1:
+                continue
+            dirty = True
+            if ch == curses.KEY_RESIZE:
                 continue
 
             if ch in (curses.KEY_UP, ord("k")):
@@ -1087,9 +1108,16 @@ def main():
         os.execvp("sudo", ["sudo", sys.argv[0], *sys.argv[1:]])
 
     os.environ.setdefault("ESCDELAY", "25")
+
+    def _on_signal(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGHUP, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
     try:
         curses.wrapper(lambda stdscr: SoftAPTUI(stdscr).run())
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit):
         pass
 
 
